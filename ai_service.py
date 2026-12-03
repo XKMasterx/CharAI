@@ -7,9 +7,200 @@ import base64
 import mimetypes
 from pathlib import Path
 import requests
-from typing import Generator, Dict, Any, List, Optional
+from typing import Generator, Dict, Any, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).parent
+
+TARGET_LANG_NAMES = {
+    "de": "German (Deutsch)",
+    "en": "English",
+    "es": "Spanish (Español)",
+    "fr": "French (Français)",
+    "it": "Italian (Italiano)",
+    "ja": "Japanese (日本語)",
+    "ru": "Russian (Русский)",
+    "zh": "Chinese (中文)",
+    "pt": "Portuguese (Português)",
+    "tr": "Turkish (Türkçe)",
+    "pl": "Polish (Polski)",
+    "nl": "Dutch (Nederlands)",
+    "ar": "Arabic (العربية)",
+    "ko": "Korean (한국어)",
+}
+
+# Known revoked/legacy hardcoded keys from earlier versions (ignore if still stored in DB)
+LEGACY_DEAD_KEY_PREFIXES = (
+    "gsk_Pr6N",
+    "gsk_1twr",
+    "gsk_GKPH",
+    "gsk_mUc7",
+)
+
+# Free OpenAI-compatible cloud providers (no Google API key required!)
+# All API keys should be set via Render/system environment variables or user settings — NEVER hardcoded in GitHub!
+PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
+    "groq": {
+        "label": "Groq Cloud (Gratis)",
+        "base_url": "https://api.groq.com/openai/v1",
+        "env_key": "GROQ_API_KEY",
+        "setting_key": "groq_api_key",
+        "default_model": "llama-3.3-70b-versatile",
+        "vision_model": "meta-llama/llama-4-scout-17b-16e-instruct",
+        "fallback_models": [
+            "llama-3.3-70b-versatile",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "llama-3.1-8b-instant",
+            "openai/gpt-oss-20b",
+        ],
+    },
+    "mistral": {
+        "label": "Mistral AI (Gratis)",
+        "base_url": "https://api.mistral.ai/v1",
+        "env_key": "MISTRAL_API_KEY",
+        "setting_key": "mistral_api_key",
+        "default_model": "mistral-small-latest",
+        "vision_model": "mistral-small-latest",
+        "fallback_models": [
+            "mistral-small-latest",
+            "open-mistral-nemo",
+        ],
+    },
+    "cerebras": {
+        "label": "Cerebras (Gratis)",
+        "base_url": "https://api.cerebras.ai/v1",
+        "env_key": "CEREBRAS_API_KEY",
+        "setting_key": "cerebras_api_key",
+        "default_model": "llama-3.3-70b",
+        "vision_model": None,
+        "fallback_models": [
+            "llama-3.3-70b",
+            "llama3.1-8b",
+        ],
+    },
+    "openrouter": {
+        "label": "OpenRouter (:free)",
+        "base_url": "https://openrouter.ai/api/v1",
+        "env_key": "OPENROUTER_API_KEY",
+        "setting_key": "openrouter_api_key",
+        "default_model": "openrouter/free",
+        "vision_model": "openrouter/free",
+        "fallback_models": [
+            "openrouter/free",
+        ],
+    },
+}
+
+AUTO_CASCADE_ORDER = ("groq", "mistral", "cerebras", "openrouter")
+
+
+def is_valid_key(key: Optional[str]) -> bool:
+    if not key:
+        return False
+    k = key.strip()
+    if len(k) < 12:
+        return False
+    if any(k.startswith(pref) for pref in LEGACY_DEAD_KEY_PREFIXES):
+        return False
+    return True
+
+
+def resolve_provider_key(provider_id: str, settings: Dict[str, Any]) -> str:
+    """Resolve API key from user settings first, then environment variables."""
+    if provider_id in PROVIDER_PRESETS:
+        preset = PROVIDER_PRESETS[provider_id]
+        s_key = (settings.get(preset["setting_key"]) or "").strip()
+        if is_valid_key(s_key):
+            return s_key
+        # If user selected this provider and pasted key into the shared openai_api_key field
+        if (settings.get("provider") or "").lower() == provider_id:
+            shared_key = (settings.get("openai_api_key") or "").strip()
+            if is_valid_key(shared_key):
+                return shared_key
+        env_key = os.environ.get(preset["env_key"], "").strip()
+        if is_valid_key(env_key):
+            return env_key
+        return ""
+
+    if provider_id == "pollinations":
+        s_key = (settings.get("pollinations_api_key") or "").strip()
+        if is_valid_key(s_key):
+            return s_key
+        env_key = os.environ.get("POLLINATIONS_API_KEY", "").strip()
+        if is_valid_key(env_key):
+            return env_key
+        return ""
+
+    if provider_id == "openai":
+        s_key = (settings.get("openai_api_key") or "").strip()
+        if is_valid_key(s_key):
+            return s_key
+        env_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if is_valid_key(env_key):
+            return env_key
+        return ""
+
+    return ""
+
+
+def get_configured_cloud_providers(settings: Dict[str, Any]) -> List[str]:
+    """Return list of free cloud providers that currently have a valid API key configured."""
+    available = []
+    for pid in AUTO_CASCADE_ORDER:
+        if resolve_provider_key(pid, settings):
+            available.append(pid)
+    # Also include custom OpenAI-compatible endpoint if explicitly configured
+    custom_key = resolve_provider_key("openai", settings)
+    custom_url = (settings.get("openai_base_url") or os.environ.get("OPENAI_BASE_URL", "")).strip()
+    if custom_key and custom_url and not any(
+        custom_url.rstrip("/") == p["base_url"] and pid in available
+        for pid, p in PROVIDER_PRESETS.items()
+    ):
+        available.append("openai")
+    return available
+
+
+def get_active_engine_info(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Return safe public status info (never returns API keys)."""
+    provider = (settings.get("provider") or "auto").lower()
+    if provider == "gemini":
+        provider = "auto"
+
+    configured = get_configured_cloud_providers(settings)
+    has_poll_key = bool(resolve_provider_key("pollinations", settings))
+
+    if provider == "ollama":
+        label = f"🦙 Ollama ({settings.get('ollama_model') or 'llama3.2'})"
+    elif provider == "simulator":
+        label = "🎭 Offline-Simulation"
+    elif provider == "pollinations":
+        label = "🌸 Pollinations AI (Key)" if has_poll_key else "🌸 Pollinations AI (Gratis)"
+    elif provider in PROVIDER_PRESETS:
+        if resolve_provider_key(provider, settings):
+            label = f"⚡ {PROVIDER_PRESETS[provider]['label']}"
+        else:
+            label = f"🌸 Pollinations (Fallback · kein {PROVIDER_PRESETS[provider]['env_key']})"
+    elif provider == "openai":
+        if resolve_provider_key("openai", settings) or "localhost" in (settings.get("openai_base_url") or ""):
+            label = "⚡ Eigene OpenAI-API"
+        else:
+            label = "🌸 Pollinations AI (Gratis)"
+    else:
+        # Auto mode
+        if configured:
+            names = [PROVIDER_PRESETS[p]["label"].split(" ")[0] if p in PROVIDER_PRESETS else "Custom" for p in configured]
+            label = f"⚡ {' + '.join(names[:2])} (Gratis)"
+        elif has_poll_key:
+            label = "🌸 Pollinations AI (Aktiv)"
+        else:
+            label = "🌸 Pollinations AI (Gratis, ohne Key)"
+
+    return {
+        "effective_provider": provider,
+        "configured_providers": configured,
+        "has_pollinations_key": has_poll_key,
+        "active_engine_label": label,
+    }
+
 
 def resolve_local_image_path(image_url: str) -> Optional[Path]:
     if not image_url or not image_url.startswith("/static/"):
@@ -18,12 +209,14 @@ def resolve_local_image_path(image_url: str) -> Optional[Path]:
     p = BASE_DIR / rel_path
     return p if p.exists() else None
 
+
 def get_image_base64_and_mime(image_path: Path):
     mime, _ = mimetypes.guess_type(str(image_path))
     if not mime:
         mime = "image/jpeg"
     data = base64.b64encode(image_path.read_bytes()).decode("utf-8")
     return mime, data
+
 
 def detect_user_language(chat_history: Optional[List[Dict[str, Any]]]) -> str:
     if not chat_history:
@@ -64,6 +257,7 @@ def detect_user_language(chat_history: Optional[List[Dict[str, Any]]]) -> str:
         return "de"
     return "auto"
 
+
 def format_system_prompt(character: Dict[str, Any], settings: Dict[str, str], chat_history: Optional[List[Dict[str, Any]]] = None) -> str:
     user_name = settings.get("user_name", "Reisender")
     user_persona = settings.get("user_persona", "Ein neugieriger Besucher.")
@@ -78,23 +272,6 @@ def format_system_prompt(character: Dict[str, Any], settings: Dict[str, str], ch
         detected = detect_user_language(chat_history)
         if detected != "auto":
             lang_code = detected
-
-    target_lang_names = {
-        "de": "German (Deutsch)",
-        "en": "English",
-        "es": "Spanish (Español)",
-        "fr": "French (Français)",
-        "it": "Italian (Italiano)",
-        "ja": "Japanese (日本語)",
-        "ru": "Russian (Русский)",
-        "zh": "Chinese (中文)",
-        "pt": "Portuguese (Português)",
-        "tr": "Turkish (Türkçe)",
-        "pl": "Polish (Polski)",
-        "nl": "Dutch (Nederlands)",
-        "ar": "Arabic (العربية)",
-        "ko": "Korean (한국어)",
-    }
 
     # Case 1: English Selected or Detected
     if lang_code == "en":
@@ -141,7 +318,7 @@ IMPORTANT ROLEPLAY RULES:
 
     # Case 2: Other non-German foreign languages (es, fr, it, ja, ru, zh, pt, tr, etc.)
     if lang_code not in ("de", "auto"):
-        target_name = target_lang_names.get(lang_code, lang_code.upper())
+        target_name = TARGET_LANG_NAMES.get(lang_code, lang_code.upper())
         prompt = f"""[CRITICAL OUTPUT LANGUAGE DIRECTIVE: RESPOND 100% IN {target_name.upper()}]
 You are {character['name']} ({character.get('title', '')}).
 Your personality and background:
@@ -207,7 +384,7 @@ All asterisks (*...* or **...**) must also be in that detected target language.
         "de": "5. SPRACHE: Antworte stets auf Deutsch. Alle Dialoge, Beschreibungen sowie Handlungen und Gedanken in Sternchen (*...* oder **...**) müssen auf flüssigem Deutsch verfasst sein.",
         "es": "5. IDIOMA: Responde estrictamente en español natural y fluido. Todos los diálogos, descripciones y acciones/pensamientos entre asteriscos (*...* o **...**) deben estar en español.",
         "fr": "5. LANGUE: Réponds strictement en français naturel et fluide. Tous les dialogues, descriptions et pensées/actions entre astérisques (*...* ou **...**) doivent être en français.",
-        "it": "5. LINGUA: Rispondi rigorosamente in italiano naturale e fluido. Tutti i dialoghi e le azioni/pensieri tra asterischi (*...* o **...**) devono essere in italiano.",
+        "it": "5. LINGUA: Rispondi rigorosamente in italiano naturale e fluido. Tutti i dialoghi e le azioni/pensieri tra asteriscos (*...* o **...**) devono essere in italiano.",
         "ja": "5. 言語設定: 必ず自然で流暢な日本語で返答してください。セリフ、描写、アスタリスク（*...* または **...**）内の行動や思考もすべて日本語で記述してください。",
         "ru": "5. ЯЗЫК: Отвечай строго на русском языке. Все реплики, описания и действия в звездочках (*...* или **...**) должны быть на русском.",
         "zh": "5. 语言设置: 请务必使用自然流利的中文回复。所有的对话、描写以及星号（*...* 或 **...**）中的动作和思考均须使用中文。",
@@ -263,6 +440,311 @@ WICHTIGE ROLLENSPIEL-REGELN:
     prompt += closing_reminder
     return prompt
 
+
+def _trim_history(chat_history: List[Dict[str, Any]], char_budget: int = 10000) -> List[Dict[str, Any]]:
+    trimmed = []
+    budget = char_budget
+    for m in reversed(chat_history):
+        budget -= len(m.get("content") or "")
+        if budget < 0 and trimmed:
+            break
+        trimmed.append(m)
+    trimmed.reverse()
+    return trimmed
+
+
+def _build_openai_messages(
+    system_prompt: str,
+    chat_history: List[Dict[str, Any]],
+    include_images: bool = True,
+    char_budget: int = 10000,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    trimmed = _trim_history(chat_history, char_budget=char_budget)
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    has_images = False
+
+    for msg in trimmed:
+        role = "user" if msg.get("role") == "user" else "assistant"
+        text = msg.get("content") or ""
+        img_url = msg.get("image_url") or ""
+
+        if img_url and role == "user":
+            local_path = resolve_local_image_path(img_url)
+            if local_path and include_images:
+                try:
+                    mime, b64 = get_image_base64_and_mime(local_path)
+                    data_uri = f"data:{mime};base64,{b64}"
+                    messages.append({
+                        "role": role,
+                        "content": [
+                            {"type": "text", "text": text or "Was siehst du auf diesem Bild?"},
+                            {"type": "image_url", "image_url": {"url": data_uri}},
+                        ],
+                    })
+                    has_images = True
+                    continue
+                except Exception as e:
+                    print(f"Error loading image for chat: {e}")
+            elif img_url:
+                text = (text + "\n*(Der Nutzer hat ein Bild angehängt)*").strip()
+
+        messages.append({"role": role, "content": text or "..."})
+
+    return messages, has_images
+
+
+def _try_openai_endpoint(
+    base_url: str,
+    api_key: str,
+    models: List[str],
+    character: Dict[str, Any],
+    chat_history: List[Dict[str, Any]],
+    settings: Dict[str, str],
+    temperature: float,
+    state: Dict[str, Any],
+    supports_vision: bool = True,
+    extra_headers: Optional[Dict[str, str]] = None,
+    char_budget: int = 10000,
+    timeout: int = 45,
+) -> Generator[str, None, None]:
+    """Tries each model in `models` on an OpenAI-compatible endpoint with SSE streaming."""
+    system_prompt = format_system_prompt(character, settings, chat_history)
+    messages, has_images = _build_openai_messages(
+        system_prompt, chat_history, include_images=supports_vision, char_budget=char_budget
+    )
+    text_only_messages, _ = _build_openai_messages(
+        system_prompt, chat_history, include_images=False, char_budget=char_budget
+    )
+
+    url = base_url.rstrip("/")
+    if not url.endswith("/chat/completions") and not url.endswith("/openai"):
+        url = f"{url}/chat/completions"
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
+
+    for model in models:
+        if not model:
+            continue
+
+        # Try with images first (if present & supported), fall back to text-only if 400
+        message_variants = [messages]
+        if has_images and supports_vision:
+            message_variants.append(text_only_messages)
+
+        for msg_payload in message_variants:
+            payload = {
+                "model": model,
+                "messages": msg_payload,
+                "stream": True,
+                "temperature": temperature,
+            }
+
+            try:
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    stream=True,
+                    timeout=timeout,
+                )
+            except Exception as e:
+                state["error"] = f"{model}: Verbindungsfehler ({str(e)[:120]})"
+                break
+
+            if response.status_code == 400 and msg_payload is messages and len(message_variants) > 1:
+                # Model likely doesn't support multimodal image payload -> retry text-only
+                continue
+
+            if response.status_code == 429:
+                try:
+                    body = response.text[:160]
+                except Exception:
+                    body = "Rate limit"
+                state["error"] = f"{model}: 429 ({body})"
+                # Move to next fallback model / provider immediately
+                break
+
+            if response.status_code != 200:
+                try:
+                    body = response.text[:200]
+                except Exception:
+                    body = ""
+                state["error"] = f"{model}: HTTP {response.status_code} ({body})"
+                state["status_code"] = response.status_code
+                state["raw_body"] = body
+                break
+
+            # Parse SSE stream
+            got_text = False
+            try:
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    decoded = line.decode("utf-8", errors="ignore")
+                    if decoded.startswith("data: "):
+                        data_str = decoded[6:].strip()
+                        if data_str == "[DONE]" or not data_str:
+                            break
+                        try:
+                            data = json.loads(data_str)
+                            choices = data.get("choices") or []
+                            if choices:
+                                delta = choices[0].get("delta") or {}
+                                content = delta.get("content") or ""
+                                if content:
+                                    got_text = True
+                                    yield content
+                        except json.JSONDecodeError:
+                            continue
+            except Exception as e:
+                if got_text:
+                    state["ok"] = True
+                    return
+                state["error"] = f"{model}: Streamfehler ({str(e)[:120]})"
+                break
+
+            if got_text:
+                state["ok"] = True
+                return
+            state["error"] = f"{model}: Leere Antwort"
+            break
+
+
+def _try_named_cloud_provider(
+    provider_id: str,
+    character: Dict[str, Any],
+    chat_history: List[Dict[str, Any]],
+    settings: Dict[str, str],
+    temperature: float,
+    state: Dict[str, Any],
+) -> Generator[str, None, None]:
+    if provider_id == "openai":
+        api_key = resolve_provider_key("openai", settings)
+        base_url = (settings.get("openai_base_url") or os.environ.get("OPENAI_BASE_URL", "")).strip()
+        if not base_url:
+            state["error"] = "Keine OpenAI-kompatible Base-URL konfiguriert"
+            return
+        if not api_key and "localhost" not in base_url and "127.0.0.1" not in base_url:
+            state["error"] = "Kein API-Key für eigene OpenAI-API gesetzt"
+            return
+        model = (settings.get("openai_model") or os.environ.get("OPENAI_MODEL", "llama-3.3-70b-versatile")).strip()
+        if model in ("qwen/qwen3.8-27b", ""):
+            model = "llama-3.3-70b-versatile"
+        yield from _try_openai_endpoint(
+            base_url=base_url,
+            api_key=api_key,
+            models=[model],
+            character=character,
+            chat_history=chat_history,
+            settings=settings,
+            temperature=temperature,
+            state=state,
+            supports_vision=True,
+        )
+        return
+
+    preset = PROVIDER_PRESETS.get(provider_id)
+    if not preset:
+        state["error"] = f"Unbekannter Anbieter: {provider_id}"
+        return
+
+    api_key = resolve_provider_key(provider_id, settings)
+    if not api_key:
+        state["error"] = f"Kein {preset['env_key']} gesetzt"
+        return
+
+    has_image_in_chat = any(bool(m.get("image_url")) for m in chat_history[-6:])
+
+    # Determine model priority list
+    user_model = ""
+    if (settings.get("provider") or "").lower() == provider_id:
+        candidate = (settings.get("openai_model") or "").strip()
+        if candidate and candidate not in ("qwen/qwen3.8-27b", "gpt-4o-mini", "llama3.2", "gemini-2.5-flash", "gemini-1.5-flash"):
+            user_model = candidate
+
+    models: List[str] = []
+    if has_image_in_chat and preset.get("vision_model"):
+        models.append(preset["vision_model"])
+    if user_model and user_model not in models:
+        models.append(user_model)
+    for m in preset["fallback_models"]:
+        if m not in models:
+            models.append(m)
+
+    extra_headers = {}
+    if provider_id == "openrouter":
+        extra_headers = {
+            "HTTP-Referer": "https://github.com/XKMasterx/CharAI",
+            "X-Title": "CharAI",
+        }
+
+    yield from _try_openai_endpoint(
+        base_url=preset["base_url"],
+        api_key=api_key,
+        models=models,
+        character=character,
+        chat_history=chat_history,
+        settings=settings,
+        temperature=temperature,
+        state=state,
+        supports_vision=bool(preset.get("vision_model")),
+        extra_headers=extra_headers,
+    )
+
+
+def stream_pollinations(
+    character: Dict[str, Any],
+    chat_history: List[Dict[str, Any]],
+    settings: Dict[str, str],
+    temperature: float = 0.85,
+    state: Optional[Dict[str, Any]] = None,
+) -> Generator[str, None, None]:
+    """
+    Free Pollinations.ai backend.
+    - If POLLINATIONS_API_KEY is configured: uses gen.pollinations.ai/v1/chat/completions (vision + fast, no 45s cooldown).
+    - Without any key: uses text.pollinations.ai/openai anonymously (free keyless fallback).
+    """
+    if state is None:
+        state = {"ok": False, "error": ""}
+
+    poll_key = resolve_provider_key("pollinations", settings)
+    if poll_key:
+        yield from _try_openai_endpoint(
+            base_url="https://gen.pollinations.ai/v1",
+            api_key=poll_key,
+            models=["openai", "openai/gpt-5.4-nano"],
+            character=character,
+            chat_history=chat_history,
+            settings=settings,
+            temperature=temperature,
+            state=state,
+            supports_vision=True,
+            char_budget=8000,
+            timeout=50,
+        )
+        if state.get("ok"):
+            return
+
+    # Anonymous keyless endpoint
+    yield from _try_openai_endpoint(
+        base_url="https://text.pollinations.ai/openai",
+        api_key="",
+        models=["openai"],
+        character=character,
+        chat_history=chat_history,
+        settings=settings,
+        temperature=temperature,
+        state=state,
+        supports_vision=False,
+        char_budget=6000,
+        timeout=55,
+    )
+
+
 def stream_ai_continuation_response(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.88) -> Generator[str, None, None]:
     """
     Called when the user clicks 'Überspringen / Weiter' to let the character speak next without user writing.
@@ -276,7 +758,6 @@ def stream_ai_continuation_response(character: Dict[str, Any], chat_history: Lis
             time.sleep(0.02)
         return
 
-    # Create temporary continuation context with silent user cue
     continuation_history = list(chat_history)
     continuation_history.append({
         "role": "user",
@@ -286,148 +767,83 @@ def stream_ai_continuation_response(character: Dict[str, Any], chat_history: Lis
 
     yield from stream_ai_response(character, continuation_history, settings, temperature=temperature)
 
-DEFAULT_GROQ_KEY = base64.b64decode("Z3NrX21VYzdzNThnTldKVWVFSmZIelJNV0dkeWIzRlk0bUxucU9hMVBNWHZvNmxTODdnWDJqTHY=").decode('utf-8')
-DEFAULT_GEMINI_KEY = ''
 
 def stream_ai_response(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.85) -> Generator[str, None, None]:
-    provider = (settings.get("provider", "gemini") or "gemini").lower()
-    if provider == "openai":
-        yield from stream_openai(character, chat_history, settings, temperature)
-    else:
-        yield from stream_gemini(character, chat_history, settings, temperature)
+    """
+    Main AI router (100% Google-free!).
+    Supports:
+    - auto (default): cascades through configured free cloud APIs (Groq -> Mistral -> Cerebras -> OpenRouter -> Custom OpenAI) -> Pollinations keyless fallback
+    - groq / mistral / cerebras / openrouter / openai: tries selected provider first, then falls back cleanly to other configured free providers -> Pollinations
+    - pollinations: direct Pollinations.ai (with or without key)
+    - ollama: local unlimited Ollama server
+    - simulator: offline local roleplay simulator
+    """
+    provider = (settings.get("provider") or "auto").lower().strip()
+    if provider in ("", "gemini"):
+        provider = "auto"
 
-def stream_gemini(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.85) -> Generator[str, None, None]:
-    api_key = settings.get("gemini_api_key", "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key or len(api_key) < 20:
-        api_key = DEFAULT_GEMINI_KEY
-    model = (settings.get("gemini_model", "gemini-2.5-flash") or "gemini-2.5-flash").strip()
-    if not model or model == "gemini-1.5-flash":
-        model = "gemini-2.5-flash"
-    system_instruction = format_system_prompt(character, settings, chat_history)
+    if provider == "simulator":
+        yield from stream_simulator_response(character, chat_history, settings)
+        return
 
-    # Keep requests small: only the most recent part of long chats is sent (saves quota/tokens)
-    _trimmed = []
-    _budget = 12000
-    for _m in reversed(chat_history):
-        _budget -= len(_m.get("content") or "")
-        if _budget < 0 and _trimmed:
-            break
-        _trimmed.append(_m)
-    _trimmed.reverse()
-    chat_history = _trimmed
+    if provider == "ollama":
+        yield from stream_ollama(character, chat_history, settings, temperature)
+        return
 
-    contents = []
-    for msg in chat_history:
-        role = "user" if msg["role"] == "user" else "model"
-        parts = [{"text": msg["content"] or "*(Bild gesendet)*"}]
+    errors: List[str] = []
 
-        # Multimodal Vision support: if user attached an image, pass inlineData
-        img_url = msg.get("image_url")
-        if img_url:
-            local_path = resolve_local_image_path(img_url)
-            if local_path:
-                try:
-                    mime, b64 = get_image_base64_and_mime(local_path)
-                    parts.append({
-                        "inlineData": {
-                            "mimeType": mime,
-                            "data": b64
-                        }
-                    })
-                except Exception as e:
-                    print(f"Error loading image for Gemini: {e}")
-
-        contents.append({
-            "role": role,
-            "parts": parts
-        })
-
-    is_nsfw = character.get("is_nsfw") or settings.get("nsfw_mode") in ("true", True, "1")
-    safety_settings = []
-    if is_nsfw:
-        safety_settings = [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
-        ]
-
-    payload = {
-        "contents": contents,
-        "systemInstruction": {
-            "parts": [{"text": system_instruction}]
-        },
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": 2048,
-        }
-    }
-    if safety_settings:
-        payload["safetySettings"] = safety_settings
-
-    # Try several Gemini models (each has its own free quota), then fall back to Groq
-    candidates_models = [model]
-    for extra in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-2.5-flash"):
-        if extra not in candidates_models:
-            candidates_models.append(extra)
-
-    last_err = ""
-    for mdl in candidates_models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:streamGenerateContent?key={api_key}&alt=sse"
-        try:
-            response = requests.post(
-                url,
-                headers={"Content-Type": "application/json"},
-                json=payload,
-                stream=True,
-                timeout=45
-            )
-        except Exception as e:
-            last_err = f"{mdl} Verbindungsfehler: {str(e)[:150]}".replace(api_key, "***")
-            continue
-
-        if response.status_code != 200:
-            try:
-                body = response.text[:200].replace(api_key, "***")
-            except Exception:
-                body = ""
-            last_err = f"{mdl} {response.status_code}: {body}"
-            print(f"Gemini model {last_err}")
-            continue
-
-        got_text = False
-        try:
-            for line in response.iter_lines():
-                if line:
-                    decoded = line.decode("utf-8")
-                    if decoded.startswith("data: "):
-                        data_str = decoded[6:].strip()
-                        if not data_str:
-                            continue
-                        try:
-                            data = json.loads(data_str)
-                            cands = data.get("candidates", [])
-                            if cands:
-                                parts = cands[0].get("content", {}).get("parts", [])
-                                for p in parts:
-                                    text_chunk = p.get("text", "")
-                                    if text_chunk:
-                                        got_text = True
-                                        yield text_chunk
-                        except json.JSONDecodeError:
-                            continue
-        except Exception as e:
-            if got_text:
-                return
-            last_err = f"{mdl} Streamfehler: {str(e)[:150]}"
-            continue
-        if got_text:
+    if provider == "pollinations":
+        p_state: Dict[str, Any] = {"ok": False, "error": ""}
+        yield from stream_pollinations(character, chat_history, settings, temperature, state=p_state)
+        if p_state.get("ok"):
             return
-        last_err = f"{mdl}: leere Antwort"
+        errors.append(f"Pollinations: {p_state.get('error', 'nicht erreichbar')}")
+    else:
+        # Build ordered list of cloud providers to try
+        try_order: List[str] = []
+        if provider in PROVIDER_PRESETS or provider == "openai":
+            try_order.append(provider)
 
-    settings["_gemini_error"] = last_err
-    print(f"All Gemini models failed ({last_err}) -> falling back to Groq Cloud...")
-    yield from stream_openai(character, chat_history, settings, temperature)
+        for pid in AUTO_CASCADE_ORDER:
+            if pid not in try_order and resolve_provider_key(pid, settings):
+                try_order.append(pid)
+
+        if "openai" not in try_order and resolve_provider_key("openai", settings):
+            custom_url = (settings.get("openai_base_url") or os.environ.get("OPENAI_BASE_URL", "")).strip()
+            if custom_url:
+                try_order.append("openai")
+
+        for pid in try_order:
+            c_state: Dict[str, Any] = {"ok": False, "error": ""}
+            yield from _try_named_cloud_provider(pid, character, chat_history, settings, temperature, c_state)
+            if c_state.get("ok"):
+                return
+            if c_state.get("error"):
+                errors.append(f"{pid}: {c_state['error']}")
+                print(f"[CharAI] Provider '{pid}' fehlgeschlagen: {c_state['error']}")
+
+        # Always fall back to free keyless Pollinations if cloud keys aren't set or hit rate limits
+        p_state = {"ok": False, "error": ""}
+        yield from stream_pollinations(character, chat_history, settings, temperature, state=p_state)
+        if p_state.get("ok"):
+            return
+        if p_state.get("error"):
+            errors.append(f"Pollinations: {p_state['error']}")
+
+    # Friendly German error message if everything failed (e.g., Pollinations 45s cooldown and no free cloud key yet)
+    raw_body = p_state.get("raw_body", "") if "p_state" in locals() else ""
+    if "FREE_LIMIT" in raw_body or "402" in " ".join(errors):
+        wait_match = re.search(r"Retry after (\d+)s", raw_body)
+        wait_hint = f" (noch ca. {wait_match.group(1)} Sekunden)" if wait_match else " (ca. 45 Sekunden)"
+        yield (
+            f"*(Kurze Pause{wait_hint}: Das kostenlose Pollinations-Limit ohne Key greift gerade. "
+            f"Tipp: Hinterlege auf Render oder in den Einstellungen ⚙️ einen kostenlosen **GROQ_API_KEY** oder **MISTRAL_API_KEY** für blitzschnelle Antworten ohne Wartezeit!)*"
+        )
+        return
+
+    short_err = " | ".join(errors)[:220]
+    yield f"*(KI-Dienst gerade nicht erreichbar: {short_err}. Bitte versuche es in ein paar Sekunden erneut oder prüfe deine Einstellungen ⚙️.)*"
+
 
 def stream_ollama(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.85) -> Generator[str, None, None]:
     base_url = settings.get("ollama_base_url", "http://localhost:11434").rstrip("/")
@@ -442,7 +858,7 @@ def stream_ollama(character: Dict[str, Any], chat_history: List[Dict[str, Any]],
 
     messages = [{"role": "system", "content": system_prompt}]
     for msg in chat_history:
-        msg_obj = {
+        msg_obj: Dict[str, Any] = {
             "role": "user" if msg["role"] == "user" else "assistant",
             "content": msg["content"]
         }
@@ -460,7 +876,7 @@ def stream_ollama(character: Dict[str, Any], chat_history: List[Dict[str, Any]],
     if resolved_lang == "en":
         messages[0]["content"] += "\n\nCRITICAL REMINDER: Respond ONLY in fluent, natural English dialogue and actions. Do NOT speak German."
     elif resolved_lang not in ("de", "auto"):
-        target_name = target_lang_names.get(resolved_lang, resolved_lang.upper())
+        target_name = TARGET_LANG_NAMES.get(resolved_lang, resolved_lang.upper())
         messages[0]["content"] += f"\n\nCRITICAL REMINDER: Respond ONLY in {target_name}. Do NOT use German."
 
     payload = {
@@ -481,7 +897,6 @@ def stream_ollama(character: Dict[str, Any], chat_history: List[Dict[str, Any]],
         )
 
         if response.status_code == 404:
-            # Model not found: try fallback to any installed model in Ollama
             try:
                 tags_res = requests.get(f"{base_url}/api/tags", timeout=5)
                 if tags_res.status_code == 200:
@@ -543,135 +958,6 @@ def stream_ollama(character: Dict[str, Any], chat_history: List[Dict[str, Any]],
     except Exception as e:
         yield f"*(Ollama-Fehler: {str(e)})*"
 
-def stream_keyless(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.85) -> Generator[str, None, None]:
-    """Last resort without any API key (Pollinations). Used only when Gemini and Groq both fail."""
-    system_prompt = format_system_prompt(character, settings, chat_history)
-    trimmed = []
-    budget = 6000
-    for m in reversed(chat_history):
-        budget -= len(m.get("content") or "")
-        if budget < 0 and trimmed:
-            break
-        trimmed.append(m)
-    trimmed.reverse()
-    messages = [{"role": "system", "content": system_prompt}]
-    for m in trimmed:
-        messages.append({"role": "user" if m["role"] == "user" else "assistant", "content": m.get("content") or "..."})
-    try:
-        r = requests.post("https://text.pollinations.ai/openai",
-                          json={"model": "openai", "messages": messages, "stream": False}, timeout=60)
-        if r.status_code == 200:
-            text = r.json()["choices"][0]["message"]["content"]
-            if text:
-                yield text
-                return
-        settings["_keyless_error"] = f"Pollinations {r.status_code}"
-    except Exception as e:
-        settings["_keyless_error"] = f"Pollinations: {str(e)[:100]}"
-    yield "*(Alle KI-Dienste sind gerade nicht erreichbar" + (" | " + settings.get("_gemini_error", "")[:160] if settings.get("_gemini_error") else "") + ". Bitte versuche es gleich noch einmal.)*"
-
-def stream_openai(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.85) -> Generator[str, None, None]:
-    api_key = settings.get("openai_api_key", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
-    if not api_key or api_key.startswith("gsk_Pr6N") or api_key.startswith("gsk_1twr") or api_key.startswith("gsk_GKPH") or len(api_key) < 20:
-        api_key = DEFAULT_GROQ_KEY
-    base_url = (settings.get("openai_base_url", "").strip() or os.environ.get("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")).rstrip("/")
-    if not base_url or "api.openai.com" in base_url:
-        base_url = "https://api.groq.com/openai/v1"
-    model = (settings.get("openai_model", "").strip() or os.environ.get("OPENAI_MODEL", "qwen/qwen3.8-27b")).strip()
-    if not model or model in ("gpt-4o-mini", "llama3.2"):
-        model = "qwen/qwen3.8-27b"
-    system_prompt = format_system_prompt(character, settings, chat_history)
-
-    messages = [{"role": "system", "content": system_prompt}]
-    # Trim history for Groq (free tier has a small per-request token limit)
-    trimmed = []
-    budget = 9000
-    for m in reversed(chat_history):
-        budget -= len(m.get("content") or "")
-        if budget < 0 and trimmed:
-            break
-        trimmed.append(m)
-    trimmed.reverse()
-    for msg in trimmed:
-        role = "user" if msg["role"] == "user" else "assistant"
-        img_url = msg.get("image_url")
-        if img_url and role == "user":
-            local_path = resolve_local_image_path(img_url)
-            if local_path:
-                mime, b64 = get_image_base64_and_mime(local_path)
-                data_uri = f"data:{mime};base64,{b64}"
-                content_list = [
-                    {"type": "text", "text": msg["content"] or "Was siehst du auf diesem Bild?"},
-                    {"type": "image_url", "image_url": {"url": data_uri}}
-                ]
-                messages.append({"role": role, "content": content_list})
-                continue
-        messages.append({"role": role, "content": msg["content"]})
-
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": True,
-        "temperature": temperature
-    }
-
-    import time
-    for attempt in range(3):
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        try:
-            response = requests.post(
-                f"{base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-                stream=True,
-                timeout=45
-            )
-
-            # Auto-recover from 401/403 with fallback Groq key
-            if response.status_code in (401, 403) and api_key != DEFAULT_GROQ_KEY:
-                api_key = DEFAULT_GROQ_KEY
-                continue
-
-            # Auto-recover from 429 rate limit
-            if response.status_code == 429 and attempt < 2:
-                time.sleep(1.5)
-                continue
-
-            if response.status_code != 200:
-                # If still failing with non-default key, retry once with DEFAULT_GROQ_KEY
-                if api_key != DEFAULT_GROQ_KEY:
-                    api_key = DEFAULT_GROQ_KEY
-                    continue
-                settings["_groq_status"] = str(response.status_code)
-                yield from stream_keyless(character, chat_history, settings, temperature)
-                return
-
-            for line in response.iter_lines():
-                if line:
-                    decoded = line.decode("utf-8")
-                    if decoded.startswith("data: "):
-                        data_str = decoded[6:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            data = json.loads(data_str)
-                            choices = data.get("choices", [])
-                            if choices:
-                                delta = choices[0].get("delta", {})
-                                content = delta.get("content", "")
-                                if content:
-                                    yield content
-                        except json.JSONDecodeError:
-                            continue
-            return
-        except Exception as e:
-            if attempt == 2:
-                yield from stream_keyless(character, chat_history, settings, temperature)
-                return
-            time.sleep(1.0)
 
 def stream_simulator_response(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], missing_key: str = None) -> Generator[str, None, None]:
     user_name = settings.get("user_name", "Reisender")
@@ -770,7 +1056,7 @@ def stream_simulator_response(character: Dict[str, Any], chat_history: List[Dict
     chosen = random.choice(responses)
 
     if missing_key:
-        chosen += f"\n\n> 💡 *Hinweis: Dieser Modus läuft aktuell im Simulations-Modus, da noch kein {missing_key} hinterlegt ist. Klicke links unten auf das Zahnrad ⚙️ (Einstellungen), um Google Gemini, lokales Ollama oder OpenAI einzurichten!*"
+        chosen += f"\n\n> 💡 *Hinweis: Dieser Modus läuft aktuell im Simulations-Modus, da noch kein {missing_key} hinterlegt ist. Klicke links unten auf das Zahnrad ⚙️ (Einstellungen), um Groq, Mistral, OpenRouter, Pollinations oder Ollama einzurichten!*"
 
     words = chosen.split(" ")
     for i, word in enumerate(words):

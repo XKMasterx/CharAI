@@ -592,34 +592,65 @@ def delete_message(msg_id: str):
     return {"status": "deleted"}
 
 def _public_settings(s):
-    """Never expose API keys to the browser."""
+    """Never expose API keys to the browser; expose safe status indicators instead."""
     out = dict(s)
-    for k in ("openai_api_key", "gemini_api_key"):
+    key_fields = (
+        "openai_api_key",
+        "gemini_api_key",
+        "groq_api_key",
+        "mistral_api_key",
+        "cerebras_api_key",
+        "openrouter_api_key",
+        "pollinations_api_key",
+    )
+    out["saved_keys"] = {}
+    for k in key_fields:
+        out["saved_keys"][k] = ai_service.is_valid_key(out.get(k))
         out[k] = ""
+
+    engine_info = ai_service.get_active_engine_info(s)
+    out.update(engine_info)
     return out
 
-# Settings endpoints
+# Settings & Diagnostics endpoints
 @app.get("/api/debug/ai")
 def debug_ai():
-    """Diagnose: tests Gemini + Groq from the server (no secrets returned)."""
+    """Diagnose: tests configured free cloud providers + Pollinations from the server (no secrets returned)."""
     res = {}
     s = database.get_all_settings()
-    gkey = s.get("gemini_api_key", "")
+    res["engine"] = ai_service.get_active_engine_info(s)
+
+    for pid, preset in ai_service.PROVIDER_PRESETS.items():
+        key = ai_service.resolve_provider_key(pid, s)
+        if not key:
+            res[pid] = {"configured": False, "env_var": preset["env_key"]}
+            continue
+        try:
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+            if pid == "openrouter":
+                headers["HTTP-Referer"] = "https://github.com/XKMasterx/CharAI"
+                headers["X-Title"] = "CharAI"
+            r = requests.post(
+                f"{preset['base_url']}/chat/completions",
+                headers=headers,
+                json={"model": preset["default_model"], "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8},
+                timeout=15,
+            )
+            res[pid] = {"configured": True, "status": r.status_code, "model": preset["default_model"], "body": r.text[:200]}
+        except Exception as e:
+            res[pid] = {"configured": True, "error": str(e)[:180]}
+
+    # Check Pollinations keyless fallback
     try:
         r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gkey}",
-            json={"contents": [{"parts": [{"text": "Hi"}]}]}, timeout=20)
-        res["gemini"] = {"status": r.status_code, "body": r.text[:300].replace(gkey, "***")}
+            "https://text.pollinations.ai/openai",
+            json={"model": "openai", "messages": [{"role": "user", "content": "Hi"}], "stream": False},
+            timeout=15,
+        )
+        res["pollinations"] = {"status": r.status_code, "body": r.text[:200]}
     except Exception as e:
-        res["gemini"] = {"error": str(e)[:200].replace(gkey, "***")}
-    try:
-        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": "Bearer " + s.get("openai_api_key", "")},
-            json={"model": s.get("openai_model"), "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}, timeout=20)
-        res["groq"] = {"status": r.status_code, "body": r.text[:200]}
-    except Exception as e:
-        res["groq"] = {"error": str(e)[:200]}
-    res["provider"] = s.get("provider")
+        res["pollinations"] = {"error": str(e)[:180]}
+
     return res
 
 # Settings endpoints

@@ -361,13 +361,67 @@
       <div class="modal-body">
         <form id="form-settings">
           
-          <!-- KI Engine Info Banner (Google Gemini Flash Permanently Active) -->
+          <!-- KI Engine Info Banner & Free Cloud Provider Selector -->
           <div class="settings-section">
-            <div style="background: linear-gradient(135deg, rgba(59, 130, 246, 0.15), rgba(147, 51, 234, 0.15)); border: 1px solid rgba(147, 51, 234, 0.4); border-radius: 12px; padding: 14px 16px; display: flex; align-items: center; gap: 14px; margin-bottom: 6px;">
-              <div style="font-size: 28px; line-height: 1;">✨</div>
+            <div id="engine-status-banner" style="background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(59, 130, 246, 0.14)); border: 1px solid rgba(16, 185, 129, 0.4); border-radius: 12px; padding: 14px 16px; display: flex; align-items: center; gap: 14px; margin-bottom: 10px;">
+              <div style="font-size: 26px; line-height: 1;">⚡</div>
               <div>
-                <div style="font-weight: 700; font-size: 15px; color: #a855f7;">KI-Engine: Google Gemini Flash (Dauerhaft Aktiv)</div>
-                <div style="font-size: 12px; color: #94a3b8; margin-top: 3px;">Nutzt Googles hochmodernes multimodales Modell (sieht &amp; versteht Bilder). Dauerhaft kostenlos &amp; stabil!</div>
+                <div id="engine-status-title" style="font-weight: 700; font-size: 15px; color: #34d399;">Gratis Cloud-KI aktiv</div>
+                <div id="engine-status-desc" style="font-size: 12px; color: #94a3b8; margin-top: 3px;">Kein Google-API-Key nötig! Nutzt kostenlose Cloud-APIs (Groq, Mistral, Cerebras, OpenRouter) mit automatischem Pollinations-Fallback.</div>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="set-provider">🤖 KI-Anbieter (100% gratis ohne Google)</label>
+              <select id="set-provider" class="input-field">
+                <option value="auto">⚡ Automatisch (Empfohlen: Groq → Mistral → Cerebras → OpenRouter → Pollinations)</option>
+                <option value="groq">🚀 Groq Cloud (Gratis, ultraschnell – Llama 3.3 70B &amp; Vision)</option>
+                <option value="mistral">🌊 Mistral AI (Gratis – Mistral Small Vision)</option>
+                <option value="openrouter">🔀 OpenRouter (Gratis :free Auto-Router)</option>
+                <option value="cerebras">⚡ Cerebras (Gratis – Llama 3.3 70B)</option>
+                <option value="pollinations">🌸 Pollinations.ai (Gratis ohne API-Key)</option>
+                <option value="ollama">🦙 Ollama (100% lokal &amp; unbegrenzt auf PC)</option>
+                <option value="openai">🔧 Eigene OpenAI-kompatible API</option>
+                <option value="simulator">🎭 Offline-Simulation (ohne Internet)</option>
+              </select>
+            </div>
+
+            <!-- Cloud API Key & Model Fields -->
+            <div id="settings-cloud-fields" style="display: none; margin-top: 8px;">
+              <div class="form-group" id="settings-custom-url-row" style="display: none;">
+                <label for="set-openai-url">API Base-URL</label>
+                <input type="text" id="set-openai-url" class="input-field" placeholder="https://api.groq.com/openai/v1">
+              </div>
+
+              <div class="form-group" id="settings-key-row">
+                <label for="set-provider-key" id="provider-key-label">API-Key (Optional – sonst Render Env-Variable)</label>
+                <input type="password" id="set-provider-key" class="input-field" placeholder="Leer lassen, falls bereits auf Render gespeichert..." autocomplete="off">
+                <span class="field-help" id="provider-key-hint">
+                  Kostenlos ohne Kreditkarte erstellen:
+                  <a href="https://console.groq.com/keys" target="_blank" rel="noopener">Groq</a> ·
+                  <a href="https://console.mistral.ai/api-keys" target="_blank" rel="noopener">Mistral</a> ·
+                  <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">OpenRouter</a> ·
+                  <a href="https://cloud.cerebras.ai/" target="_blank" rel="noopener">Cerebras</a>
+                </span>
+              </div>
+
+              <div class="form-group" id="settings-model-row" style="display: none;">
+                <label for="set-openai-model">Modell (Optional – Standard wird automatisch gewählt)</label>
+                <input type="text" id="set-openai-model" class="input-field" placeholder="z. B. llama-3.3-70b-versatile">
+              </div>
+            </div>
+
+            <!-- Local Ollama Fields -->
+            <div id="settings-ollama-fields" style="display: none; margin-top: 8px;">
+              <div class="form-row">
+                <div class="form-col">
+                  <label for="set-ollama-url">Ollama URL</label>
+                  <input type="text" id="set-ollama-url" class="input-field" placeholder="http://localhost:11434">
+                </div>
+                <div class="form-col">
+                  <label for="set-ollama-model">Ollama Modell</label>
+                  <input type="text" id="set-ollama-model" class="input-field" placeholder="llama3.2">
+                </div>
               </div>
             </div>
           </div>

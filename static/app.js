@@ -127,15 +127,19 @@ const DOM = {
 
   modalSettings: document.getElementById('modal-settings'),
   formSettings: document.getElementById('form-settings'),
-  settingsGeminiFields: document.getElementById('settings-gemini-fields'),
+  engineStatusTitle: document.getElementById('engine-status-title'),
+  engineStatusDesc: document.getElementById('engine-status-desc'),
+  setProvider: document.getElementById('set-provider'),
+  settingsCloudFields: document.getElementById('settings-cloud-fields'),
+  settingsCustomUrlRow: document.getElementById('settings-custom-url-row'),
+  settingsKeyRow: document.getElementById('settings-key-row'),
+  settingsModelRow: document.getElementById('settings-model-row'),
   settingsOllamaFields: document.getElementById('settings-ollama-fields'),
-  settingsOpenaiFields: document.getElementById('settings-openai-fields'),
-  setGeminiKey: document.getElementById('set-gemini-key'),
-  setGeminiModel: document.getElementById('set-gemini-model'),
+  setProviderKey: document.getElementById('set-provider-key'),
+  providerKeyLabel: document.getElementById('provider-key-label'),
   setOllamaUrl: document.getElementById('set-ollama-url'),
   setOllamaModel: document.getElementById('set-ollama-model'),
   setOpenaiUrl: document.getElementById('set-openai-url'),
-  setOpenaiKey: document.getElementById('set-openai-key'),
   setOpenaiModel: document.getElementById('set-openai-model'),
   setNsfwMode: document.getElementById('set-nsfw-mode'),
   setRoleplayTone: document.getElementById('set-roleplay-tone'),
@@ -197,22 +201,10 @@ async function loadSettings() {
   try {
     const res = await fetch('/api/settings');
     const serverSettings = await res.json();
-    
-    // Check cached settings in localStorage (survives Render cold restarts)
-    let cached = null;
-    try {
-      const raw = localStorage.getItem('charai_cached_settings');
-      if (raw) cached = JSON.parse(raw);
-    } catch (_) {}
 
-    serverSettings.provider = serverSettings.provider || 'gemini';
-    serverSettings.gemini_model = 'gemini-2.5-flash';
-    if (!serverSettings.gemini_api_key || serverSettings.gemini_api_key.length < 20) {
-      serverSettings.gemini_api_key = '';
+    if (!serverSettings.provider || serverSettings.provider === 'gemini') {
+      serverSettings.provider = 'auto';
     }
-    serverSettings.openai_api_key = '';
-    serverSettings.openai_base_url = 'https://api.groq.com/openai/v1';
-    serverSettings.openai_model = 'qwen/qwen3.8-27b';
 
     state.settings = serverSettings;
     try {
@@ -232,6 +224,81 @@ async function loadSettings() {
   }
 }
 
+const PROVIDER_UI_META = {
+  auto: {
+    keyLabel: 'Groq API-Key (Optional – sonst Render Env-Variablen)',
+    keyField: 'groq_api_key',
+    defaultModel: 'llama-3.3-70b-versatile',
+    showUrl: false,
+    showModel: false,
+    showKey: true
+  },
+  groq: {
+    keyLabel: 'Groq API-Key (GROQ_API_KEY – gratis auf console.groq.com)',
+    keyField: 'groq_api_key',
+    defaultModel: 'llama-3.3-70b-versatile',
+    showUrl: false,
+    showModel: true,
+    showKey: true
+  },
+  mistral: {
+    keyLabel: 'Mistral API-Key (MISTRAL_API_KEY – gratis auf console.mistral.ai)',
+    keyField: 'mistral_api_key',
+    defaultModel: 'mistral-small-latest',
+    showUrl: false,
+    showModel: true,
+    showKey: true
+  },
+  openrouter: {
+    keyLabel: 'OpenRouter API-Key (OPENROUTER_API_KEY – gratis :free Modelle)',
+    keyField: 'openrouter_api_key',
+    defaultModel: 'openrouter/free',
+    showUrl: false,
+    showModel: true,
+    showKey: true
+  },
+  cerebras: {
+    keyLabel: 'Cerebras API-Key (CEREBRAS_API_KEY – gratis auf cloud.cerebras.ai)',
+    keyField: 'cerebras_api_key',
+    defaultModel: 'llama-3.3-70b',
+    showUrl: false,
+    showModel: true,
+    showKey: true
+  },
+  pollinations: {
+    keyLabel: 'Pollinations API-Key (Optional – ohne Key 1 Antwort/45s, mit Key ohne Pause)',
+    keyField: 'pollinations_api_key',
+    defaultModel: 'openai',
+    showUrl: false,
+    showModel: false,
+    showKey: true
+  },
+  openai: {
+    keyLabel: 'API-Key für eigene OpenAI-kompatible API',
+    keyField: 'openai_api_key',
+    defaultModel: 'llama-3.3-70b-versatile',
+    showUrl: true,
+    showModel: true,
+    showKey: true
+  },
+  ollama: {
+    keyLabel: '',
+    keyField: '',
+    defaultModel: 'llama3.2',
+    showUrl: false,
+    showModel: false,
+    showKey: false
+  },
+  simulator: {
+    keyLabel: '',
+    keyField: '',
+    defaultModel: '',
+    showUrl: false,
+    showModel: false,
+    showKey: false
+  }
+};
+
 function updateUIWithSettings() {
   const lang = state.settings.language || 'auto';
   if (typeof applyI18nToDOM === 'function') {
@@ -241,28 +308,44 @@ function updateUIWithSettings() {
   const userName = state.settings.user_name || 'Reisender';
   DOM.sidebarUserName.textContent = userName;
 
-  DOM.sidebarProviderStatus.textContent = '✨ Gemini (Aktiv)';
-  DOM.sidebarProviderStatus.style.color = '#a855f7';
+  const prov = (state.settings.provider === 'gemini' || !state.settings.provider) ? 'auto' : state.settings.provider;
+  const activeLabel = state.settings.active_engine_label || '⚡ Gratis Cloud-KI';
+  DOM.sidebarProviderStatus.textContent = activeLabel;
+  DOM.sidebarProviderStatus.style.color = '#34d399';
+
+  if (DOM.engineStatusTitle) {
+    DOM.engineStatusTitle.textContent = `Aktive KI: ${activeLabel}`;
+  }
+  if (DOM.engineStatusDesc) {
+    const configured = Array.isArray(state.settings.configured_providers) ? state.settings.configured_providers : [];
+    if (configured.length > 0) {
+      DOM.engineStatusDesc.textContent = `Server-Keys aktiv für: ${configured.map(p => p.toUpperCase()).join(', ')} (+ Pollinations-Fallback). Kein Google-Key nötig!`;
+    } else if (state.settings.has_pollinations_key) {
+      DOM.engineStatusDesc.textContent = 'Pollinations.ai mit API-Key aktiv (schnell & ohne Google-Key).';
+    } else if (prov === 'ollama') {
+      DOM.engineStatusDesc.textContent = 'Lokales Ollama aktiv (100% kostenlos & unbegrenzt auf deinem PC).';
+    } else if (prov === 'simulator') {
+      DOM.engineStatusDesc.textContent = 'Offline-Simulation aktiv (funktioniert komplett ohne Internet).';
+    } else {
+      DOM.engineStatusDesc.textContent = 'Läuft sofort gratis über Pollinations (ohne Key). Für blitzschnelle Antworten ohne Wartezeit einfach GROQ_API_KEY oder MISTRAL_API_KEY auf Render oder unten eintragen!';
+    }
+  }
 
   const isGlobalNsfw = ['true', true, '1'].includes(state.settings.nsfw_mode);
   if (DOM.sidebarNsfwIndicator) {
     DOM.sidebarNsfwIndicator.style.display = isGlobalNsfw ? 'inline-block' : 'none';
   }
 
-  const prov = state.settings.provider || 'openai';
-  const radios = document.getElementsByName('provider');
-  for (const r of radios) {
-    if (r.value === prov) r.checked = true;
+  if (DOM.setProvider) {
+    DOM.setProvider.value = PROVIDER_UI_META[prov] ? prov : 'auto';
   }
   handleProviderFieldsVisibility(prov);
 
-  if (DOM.setGeminiKey) DOM.setGeminiKey.value = state.settings.gemini_api_key || '';
-  if (DOM.setGeminiModel) DOM.setGeminiModel.value = state.settings.gemini_model || 'gemini-1.5-flash';
   if (DOM.setOllamaUrl) DOM.setOllamaUrl.value = state.settings.ollama_base_url || 'http://localhost:11434';
   if (DOM.setOllamaModel) DOM.setOllamaModel.value = state.settings.ollama_model || 'llama3.2';
   if (DOM.setOpenaiUrl) DOM.setOpenaiUrl.value = state.settings.openai_base_url || 'https://api.groq.com/openai/v1';
-  if (DOM.setOpenaiKey) DOM.setOpenaiKey.value = state.settings.openai_api_key || '';
-  if (DOM.setOpenaiModel) DOM.setOpenaiModel.value = state.settings.openai_model || 'qwen/qwen3.8-27b';
+  if (DOM.setOpenaiModel) DOM.setOpenaiModel.value = state.settings.openai_model || '';
+  if (DOM.setProviderKey) DOM.setProviderKey.value = '';
 
   DOM.setNsfwMode.checked = ['true', true, '1'].includes(state.settings.nsfw_mode);
   DOM.setRoleplayTone.value = state.settings.roleplay_tone || 'standard';
@@ -301,9 +384,32 @@ function updateUIWithSettings() {
 }
 
 function handleProviderFieldsVisibility(provider) {
-  if (DOM.settingsGeminiFields) DOM.settingsGeminiFields.style.display = 'none';
-  if (DOM.settingsOllamaFields) DOM.settingsOllamaFields.style.display = 'none';
-  if (DOM.settingsOpenaiFields) DOM.settingsOpenaiFields.style.display = 'none';
+  const p = PROVIDER_UI_META[provider] ? provider : 'auto';
+  const meta = PROVIDER_UI_META[p];
+
+  if (DOM.settingsOllamaFields) {
+    DOM.settingsOllamaFields.style.display = p === 'ollama' ? 'block' : 'none';
+  }
+  if (DOM.settingsCloudFields) {
+    DOM.settingsCloudFields.style.display = (meta.showKey || meta.showModel || meta.showUrl) ? 'block' : 'none';
+  }
+  if (DOM.settingsCustomUrlRow) {
+    DOM.settingsCustomUrlRow.style.display = meta.showUrl ? 'block' : 'none';
+  }
+  if (DOM.settingsKeyRow) {
+    DOM.settingsKeyRow.style.display = meta.showKey ? 'block' : 'none';
+  }
+  if (DOM.settingsModelRow) {
+    DOM.settingsModelRow.style.display = meta.showModel ? 'block' : 'none';
+  }
+  if (DOM.providerKeyLabel && meta.keyLabel) {
+    const savedMap = state.settings.saved_keys || {};
+    const hasSaved = meta.keyField && savedMap[meta.keyField];
+    DOM.providerKeyLabel.textContent = hasSaved ? `${meta.keyLabel} ✅ (gespeichert)` : meta.keyLabel;
+  }
+  if (DOM.setOpenaiModel && meta.defaultModel) {
+    DOM.setOpenaiModel.placeholder = `Standard: ${meta.defaultModel}`;
+  }
 }
 
 // -------------------------------------------------------------
@@ -2020,31 +2126,36 @@ function setupEventListeners() {
     });
   });
 
-  // Provider radio change
-  document.getElementsByName('provider').forEach(radio => {
-    radio.addEventListener('change', (e) => {
+  // Provider select change
+  if (DOM.setProvider) {
+    DOM.setProvider.addEventListener('change', (e) => {
       handleProviderFieldsVisibility(e.target.value);
     });
-  });
+  }
 
   // Save Settings Form
   DOM.formSettings.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const selectedProvider = DOM.setProvider ? DOM.setProvider.value : 'auto';
+    const meta = PROVIDER_UI_META[selectedProvider] || PROVIDER_UI_META.auto;
+
     const settingsPayload = {
-      provider: 'gemini',
-      gemini_api_key: '',
-      gemini_model: 'gemini-2.5-flash',
-      openai_base_url: 'https://api.groq.com/openai/v1',
-      openai_api_key: '',
-      openai_model: 'qwen/qwen3.8-27b',
-      ollama_base_url: 'http://localhost:11434',
-      ollama_model: 'llama3.2',
+      provider: selectedProvider,
+      openai_base_url: (DOM.setOpenaiUrl && DOM.setOpenaiUrl.value.trim()) || 'https://api.groq.com/openai/v1',
+      openai_model: (DOM.setOpenaiModel && DOM.setOpenaiModel.value.trim()) || meta.defaultModel || 'llama-3.3-70b-versatile',
+      ollama_base_url: (DOM.setOllamaUrl && DOM.setOllamaUrl.value.trim()) || 'http://localhost:11434',
+      ollama_model: (DOM.setOllamaModel && DOM.setOllamaModel.value.trim()) || 'llama3.2',
       nsfw_mode: DOM.setNsfwMode.checked ? 'true' : 'false',
       roleplay_tone: DOM.setRoleplayTone.value,
       language: DOM.setLanguage ? DOM.setLanguage.value : 'auto',
       user_name: DOM.setUserName.value.trim() || 'Reisender',
       user_persona: DOM.setUserPersona.value.trim()
     };
+
+    const enteredKey = DOM.setProviderKey ? DOM.setProviderKey.value.trim() : '';
+    if (enteredKey && meta.keyField) {
+      settingsPayload[meta.keyField] = enteredKey;
+    }
 
     try {
       const res = await fetch('/api/settings', {
@@ -2053,9 +2164,10 @@ function setupEventListeners() {
         body: JSON.stringify({ settings: settingsPayload })
       });
       if (res.ok) {
-        state.settings = settingsPayload;
+        const resData = await res.json();
+        state.settings = (resData && resData.settings) ? resData.settings : settingsPayload;
         try {
-          localStorage.setItem('charai_cached_settings', JSON.stringify(settingsPayload));
+          localStorage.setItem('charai_cached_settings', JSON.stringify(state.settings));
         } catch (_) {}
         updateUIWithSettings();
         renderSessionsMenu();

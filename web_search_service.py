@@ -2,6 +2,7 @@ import re
 import requests
 import json
 from typing import Dict, Any, Optional
+import ai_service
 
 USER_AGENT = "CharAI-Local/1.2 (https://github.com/charai-local; contact@charai.local)"
 
@@ -110,24 +111,12 @@ def auto_generate_character_profile(query: str, settings: Dict[str, Any]) -> Dic
     extract = wiki_data.get("extract", "")
     avatar = wiki_data.get("thumbnail") or "/static/avatars/default.svg"
 
-    # Try AI synthesis if Gemini or OpenAI key is configured
-    provider = settings.get("provider", "simulator")
-    gemini_key = settings.get("gemini_api_key", "").strip()
-    openai_key = settings.get("openai_api_key", "").strip()
-
-    if provider == "gemini" and gemini_key:
-        ai_card = _synthesize_with_gemini(title, description, extract, gemini_key, settings.get("gemini_model", "gemini-1.5-flash"))
-        if ai_card:
-            ai_card["avatar"] = avatar
-            ai_card["is_nsfw"] = 0
-            return ai_card
-
-    if provider == "openai" and (openai_key or "localhost" in settings.get("openai_base_url", "")):
-        ai_card = _synthesize_with_openai(title, description, extract, settings)
-        if ai_card:
-            ai_card["avatar"] = avatar
-            ai_card["is_nsfw"] = 0
-            return ai_card
+    # Try AI synthesis with any configured free cloud provider (Groq / Mistral / Cerebras / OpenRouter / Custom OpenAI)
+    ai_card = _synthesize_with_free_cloud(title, description, extract, settings)
+    if ai_card:
+        ai_card["avatar"] = avatar
+        ai_card["is_nsfw"] = 0
+        return ai_card
 
     # Smart Heuristic Synthesis (Works offline & fast!)
     return _synthesize_heuristically(title, description, extract, avatar)
@@ -165,72 +154,51 @@ Rollenspiel-Verhalten:
         "is_nsfw": 0
     }
 
-def _synthesize_with_gemini(name: str, desc: str, extract: str, api_key: str, model: str) -> Optional[Dict[str, Any]]:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    prompt = f"""Erstelle basierend auf diesen Informationen eine vollständige Character.ai Charakterkarte auf Deutsch für '{name}'.
-Beschreibung: {desc}
-Biografie / Fakten: {extract}
-
-Gib AUSSCHLIESSLICH ein valides JSON-Objekt mit folgenden Schlüsseln zurück:
-{{
-  "name": "{name}",
-  "title": "Prägnanter Titel (z. B. Meisterdetektiv oder Erfinder)",
-  "tagline": "Einprägsamer Slogan oder markantes Zitat",
-  "greeting": "Atmosphärischer Anfangstext / Erste Nachricht in Ich-Form mit Handlungen in *Sternchen*",
-  "persona": "Detaillierte Rollenspiel-Anweisung mit Hintergrund, Tonfall und Verhaltensweisen"
-}}"""
-
-    try:
-        r = requests.post(
-            url,
-            headers={"Content-Type": "application/json"},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"}
-            },
-            timeout=15
-        )
-        if r.status_code == 200:
-            data = r.json()
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-            # Clean markdown codeblocks if present
-            raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text.strip(), flags=re.MULTILINE)
-            raw_text = re.sub(r"```$", "", raw_text.strip(), flags=re.MULTILINE)
-            return json.loads(raw_text)
-    except Exception as e:
-        print(f"Gemini synthesis fallback: {e}")
-    return None
-
-def _synthesize_with_openai(name: str, desc: str, extract: str, settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    api_key = settings.get("openai_api_key", "").strip()
-    base_url = settings.get("openai_base_url", "https://api.openai.com/v1").rstrip("/")
-    model = settings.get("openai_model", "gpt-4o-mini")
-
+def _synthesize_with_free_cloud(name: str, desc: str, extract: str, settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     prompt = f"""Erstelle eine vollständige Character.ai Charakterkarte auf Deutsch für '{name}'.
 Beschreibung: {desc}
 Biografie / Fakten: {extract}
 
-Antworte ausschließlich im JSON-Format mit diesen Schlüsseln: name, title, tagline, greeting, persona."""
+Antworte AUSSCHLIESSLICH mit einem validen JSON-Objekt mit diesen Schlüsseln: name, title, tagline, greeting, persona."""
 
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    for pid in ai_service.get_configured_cloud_providers(settings):
+        if pid in ai_service.PROVIDER_PRESETS:
+            preset = ai_service.PROVIDER_PRESETS[pid]
+            base_url = preset["base_url"]
+            api_key = ai_service.resolve_provider_key(pid, settings)
+            model = preset["default_model"]
+        else:
+            base_url = (settings.get("openai_base_url") or "").rstrip("/")
+            api_key = ai_service.resolve_provider_key("openai", settings)
+            model = (settings.get("openai_model") or "llama-3.3-70b-versatile").strip()
 
-    try:
-        r = requests.post(
-            f"{base_url}/chat/completions",
-            headers=headers,
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.7,
-                "response_format": {"type": "json_object"}
-            },
-            timeout=15
-        )
-        if r.status_code == 200:
-            content = r.json()["choices"][0]["message"]["content"]
-            return json.loads(content)
-    except Exception as e:
-        print(f"OpenAI synthesis fallback: {e}")
+        if not base_url or not api_key:
+            continue
+
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+        if pid == "openrouter":
+            headers["HTTP-Referer"] = "https://github.com/XKMasterx/CharAI"
+            headers["X-Title"] = "CharAI"
+
+        try:
+            r = requests.post(
+                f"{base_url.rstrip('/')}/chat/completions",
+                headers=headers,
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.7,
+                },
+                timeout=15,
+            )
+            if r.status_code == 200:
+                content = r.json()["choices"][0]["message"]["content"]
+                raw_text = re.sub(r"^```(?:json)?\s*", "", content.strip(), flags=re.MULTILINE)
+                raw_text = re.sub(r"```$", "", raw_text.strip(), flags=re.MULTILINE)
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict) and parsed.get("name") and parsed.get("persona"):
+                    return parsed
+        except Exception as e:
+            print(f"Cloud synthesis fallback ({pid}): {e}")
+            continue
     return None

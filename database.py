@@ -5,8 +5,6 @@ import json
 import uuid
 import base64
 
-DEFAULT_GROQ_KEY = base64.b64decode("Z3NrX21VYzdzNThnTldKVWVFSmZIelJNV0dkeWIzRlk0bUxucU9hMVBNWHZvNmxTODdnWDJqTHY=").decode('utf-8')
-DEFAULT_GEMINI_KEY = ''
 DEFAULT_TURSO_URL = base64.b64decode("bGlic3FsOi8vY2hhcmFpLXhrbWFzdGVyeC5hd3MtZXUtY2VudHJhbC0xLnR1cnNvLmlv").decode('utf-8')
 DEFAULT_TURSO_TOKEN = base64.b64decode("ZXlKaGJHY2lPaUpGWkVSVFFTSXNJblI1Y0NJNklrcFhWQ0o5LmV5SmhJam9pY25jaUxDSnBZWFFpT2pFM09UUTBNVE0zTWpRc0ltbGtJam9pTURGaE1XTmlOak10WkdJd01TMDNNekprTFRneE9ETXRaV1kzWW1JMU5HRm1ORFEwSWl3aWEybGtJam9pZVRsdlZuTm1OVTFUY2s5NVVuSkpPWFF5WW5rMFNIcHJXVmhTUjFOUVdFa3RUM0pTUVhjNVpYaDJkeUlzSW5KcFpDSTZJbVJoWVRrd09XTTVMV1V3Tm1JdE5HUTNZUzFoTXpKaUxUZzROVGxoT0Raa01qaGhZaUo5LnN5SzRleHFINGRSa3BoTGRGMVRsMHpNZUtuUGJvckpKa0ZtNWxtWEgwZV9Fd2VFQWFFUFRxVDJLR205c2dJWnRFSUxYUUUxaHM0Rmo0UFRsUS1IN0JR").decode('utf-8')
 import hashlib
@@ -247,12 +245,15 @@ def init_db():
 
 def seed_settings(cursor):
     defaults = {
-        "provider": os.environ.get("DEFAULT_AI_PROVIDER", "openai" if os.environ.get("OPENAI_API_KEY") else "simulator"),
-        "gemini_api_key": "",
-        "gemini_model": "gemini-1.5-flash",
-        "openai_api_key": os.environ.get("OPENAI_API_KEY", ""),
+        "provider": os.environ.get("DEFAULT_AI_PROVIDER", "auto"),
+        "groq_api_key": "",
+        "mistral_api_key": "",
+        "cerebras_api_key": "",
+        "openrouter_api_key": "",
+        "pollinations_api_key": "",
+        "openai_api_key": "",
         "openai_base_url": os.environ.get("OPENAI_BASE_URL", "https://api.groq.com/openai/v1"),
-        "openai_model": os.environ.get("OPENAI_MODEL", "qwen/qwen3.8-27b"),
+        "openai_model": os.environ.get("OPENAI_MODEL", "llama-3.3-70b-versatile"),
         "ollama_base_url": "http://localhost:11434",
         "ollama_model": "llama3.2",
         "user_name": "Reisender",
@@ -373,12 +374,15 @@ def create_user(username: str, password: str, display_name: str = "", avatar: st
 
     # Initialize default user settings
     defaults = {
-        "provider": "ollama",
-        "gemini_api_key": "",
-        "gemini_model": "gemini-1.5-flash",
+        "provider": "auto",
+        "groq_api_key": "",
+        "mistral_api_key": "",
+        "cerebras_api_key": "",
+        "openrouter_api_key": "",
+        "pollinations_api_key": "",
         "openai_api_key": "",
-        "openai_base_url": "https://api.openai.com/v1",
-        "openai_model": "gpt-4o-mini",
+        "openai_base_url": "https://api.groq.com/openai/v1",
+        "openai_model": "llama-3.3-70b-versatile",
         "ollama_base_url": "http://localhost:11434",
         "ollama_model": "llama3.2",
         "user_name": disp_name,
@@ -837,6 +841,16 @@ def sync_messages(chat_id: str, messages_list: List[Dict[str, Any]]) -> int:
     return inserted
 
 # Settings CRUD
+_API_KEY_FIELDS = (
+    "groq_api_key",
+    "mistral_api_key",
+    "cerebras_api_key",
+    "openrouter_api_key",
+    "pollinations_api_key",
+    "openai_api_key",
+)
+_LEGACY_DEAD_KEY_PREFIXES = ("gsk_Pr6N", "gsk_1twr", "gsk_GKPH", "gsk_mUc7")
+
 def get_all_settings(user_id: Optional[str] = None) -> Dict[str, str]:
     conn = get_connection()
     cursor = conn.cursor()
@@ -849,50 +863,48 @@ def get_all_settings(user_id: Optional[str] = None) -> Dict[str, str]:
             settings_dict[r["key"]] = r["value"]
     conn.close()
 
-    # Enforce Gemini as primary engine
-    current_prov = (settings_dict.get("provider") or "").lower()
-    if not current_prov or current_prov in ("openai", "simulator"):
-        settings_dict["provider"] = "gemini"
-    
-    env_gem = os.environ.get("GEMINI_API_KEY", "").strip()
-    gemini_key = (settings_dict.get("gemini_api_key", "") or "").strip()
-    if env_gem and len(env_gem) >= 20:
-        settings_dict["gemini_api_key"] = env_gem
-    elif not gemini_key or len(gemini_key) < 20:
-        settings_dict["gemini_api_key"] = DEFAULT_GEMINI_KEY
+    # Strip legacy dead hardcoded keys if still sitting in Turso/SQLite
+    for key_field in _API_KEY_FIELDS:
+        val = (settings_dict.get(key_field) or "").strip()
+        if any(val.startswith(p) for p in _LEGACY_DEAD_KEY_PREFIXES):
+            settings_dict[key_field] = ""
 
-    gemini_model = (settings_dict.get("gemini_model", "") or "").strip()
-    if not gemini_model or gemini_model == "gemini-1.5-flash":
-        settings_dict["gemini_model"] = "gemini-2.5-flash"
+    # Automatically migrate legacy 'gemini' or unconfigured 'openai' setting to free multi-provider 'auto' mode
+    current_prov = (settings_dict.get("provider") or "").lower().strip()
+    has_custom_openai_key = bool((settings_dict.get("openai_api_key") or "").strip() or os.environ.get("OPENAI_API_KEY", "").strip())
+    is_local_openai = "localhost" in (settings_dict.get("openai_base_url") or "") or "127.0.0.1" in (settings_dict.get("openai_base_url") or "")
+    if not current_prov or current_prov == "gemini" or (current_prov == "openai" and not has_custom_openai_key and not is_local_openai):
+        settings_dict["provider"] = "auto"
 
-    # Also keep Groq ready as robust fallback
-    settings_dict["openai_base_url"] = "https://api.groq.com/openai/v1"
-    current_model = (settings_dict.get("openai_model", "") or "").strip()
-    if not current_model or current_model in ("gpt-4o-mini", "llama3.2"):
-        settings_dict["openai_model"] = "qwen/qwen3.8-27b"
+    # Migrate invalid legacy model name
+    current_model = (settings_dict.get("openai_model") or "").strip()
+    if not current_model or current_model in ("qwen/qwen3.8-27b", "gpt-4o-mini"):
+        settings_dict["openai_model"] = "llama-3.3-70b-versatile"
 
-    current_key = (settings_dict.get("openai_api_key", "") or "").strip()
-    if not current_key or current_key.startswith("gsk_Pr6N") or current_key.startswith("gsk_1twr") or current_key.startswith("gsk_GKPH") or len(current_key) < 20:
-        settings_dict["openai_api_key"] = DEFAULT_GROQ_KEY
+    if not (settings_dict.get("openai_base_url") or "").strip():
+        settings_dict["openai_base_url"] = "https://api.groq.com/openai/v1"
 
     return settings_dict
 
 def update_settings(updates: Dict[str, str], user_id: Optional[str] = None):
     sanitized = dict(updates)
-    if not sanitized.get("provider"):
-        sanitized["provider"] = "gemini"
-    gem_key = (sanitized.get("gemini_api_key") or "").strip()
-    if not gem_key or len(gem_key) < 20:
-        sanitized.pop("gemini_api_key", None)  # keep the stored key untouched
-    if not sanitized.get("gemini_model") or sanitized.get("gemini_model") == "gemini-1.5-flash":
-        sanitized["gemini_model"] = "gemini-2.5-flash"
+    prov = (sanitized.get("provider") or "auto").lower().strip()
+    if prov == "gemini" or not prov:
+        prov = "auto"
+    sanitized["provider"] = prov
 
-    sanitized["openai_base_url"] = "https://api.groq.com/openai/v1"
-    if not sanitized.get("openai_model") or sanitized.get("openai_model") in ("gpt-4o-mini", "llama3.2"):
-        sanitized["openai_model"] = "qwen/qwen3.8-27b"
-    key = (sanitized.get("openai_api_key") or "").strip()
-    if not key or key.startswith("gsk_Pr6N") or key.startswith("gsk_1twr") or key.startswith("gsk_GKPH") or len(key) < 20:
-        sanitized.pop("openai_api_key", None)  # keep the stored key untouched
+    # Never overwrite stored API keys with empty strings unless explicitly cleared via '__CLEAR__'
+    for key_field in _API_KEY_FIELDS:
+        if key_field in sanitized:
+            val = (sanitized.get(key_field) or "").strip()
+            if val == "__CLEAR__":
+                sanitized[key_field] = ""
+            elif not val or len(val) < 12 or any(val.startswith(p) for p in _LEGACY_DEAD_KEY_PREFIXES):
+                sanitized.pop(key_field, None)
+
+    # Remove deprecated Gemini keys from updates
+    sanitized.pop("gemini_api_key", None)
+    sanitized.pop("gemini_model", None)
 
     conn = get_connection()
     cursor = conn.cursor()
