@@ -543,6 +543,33 @@ def stream_ollama(character: Dict[str, Any], chat_history: List[Dict[str, Any]],
     except Exception as e:
         yield f"*(Ollama-Fehler: {str(e)})*"
 
+def stream_keyless(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.85) -> Generator[str, None, None]:
+    """Last resort without any API key (Pollinations). Used only when Gemini and Groq both fail."""
+    system_prompt = format_system_prompt(character, settings, chat_history)
+    trimmed = []
+    budget = 6000
+    for m in reversed(chat_history):
+        budget -= len(m.get("content") or "")
+        if budget < 0 and trimmed:
+            break
+        trimmed.append(m)
+    trimmed.reverse()
+    messages = [{"role": "system", "content": system_prompt}]
+    for m in trimmed:
+        messages.append({"role": "user" if m["role"] == "user" else "assistant", "content": m.get("content") or "..."})
+    try:
+        r = requests.post("https://text.pollinations.ai/openai",
+                          json={"model": "openai", "messages": messages, "stream": False}, timeout=60)
+        if r.status_code == 200:
+            text = r.json()["choices"][0]["message"]["content"]
+            if text:
+                yield text
+                return
+        settings["_keyless_error"] = f"Pollinations {r.status_code}"
+    except Exception as e:
+        settings["_keyless_error"] = f"Pollinations: {str(e)[:100]}"
+    yield "*(Alle KI-Dienste sind gerade nicht erreichbar" + (" | " + settings.get("_gemini_error", "")[:160] if settings.get("_gemini_error") else "") + ". Bitte versuche es gleich noch einmal.)*"
+
 def stream_openai(character: Dict[str, Any], chat_history: List[Dict[str, Any]], settings: Dict[str, str], temperature: float = 0.85) -> Generator[str, None, None]:
     api_key = settings.get("openai_api_key", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key or api_key.startswith("gsk_Pr6N") or api_key.startswith("gsk_1twr") or api_key.startswith("gsk_GKPH") or len(api_key) < 20:
@@ -618,8 +645,8 @@ def stream_openai(character: Dict[str, Any], chat_history: List[Dict[str, Any]],
                 if api_key != DEFAULT_GROQ_KEY:
                     api_key = DEFAULT_GROQ_KEY
                     continue
-                extra = settings.get("_gemini_error", "")
-                yield f"*(API Fehler {response.status_code}{' | ' + extra if extra else ''}: Bitte versuche es gleich noch einmal.)*"
+                settings["_groq_status"] = str(response.status_code)
+                yield from stream_keyless(character, chat_history, settings, temperature)
                 return
 
             for line in response.iter_lines():
@@ -642,7 +669,7 @@ def stream_openai(character: Dict[str, Any], chat_history: List[Dict[str, Any]],
             return
         except Exception as e:
             if attempt == 2:
-                yield f"*(Verbindungsfehler: {str(e)})*"
+                yield from stream_keyless(character, chat_history, settings, temperature)
                 return
             time.sleep(1.0)
 
