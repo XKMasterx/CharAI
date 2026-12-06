@@ -640,6 +640,24 @@ def debug_ai():
         except Exception as e:
             res[pid] = {"configured": True, "error": str(e)[:180]}
 
+    # Check custom OpenAI-compatible endpoint (e.g. SambaNova Cloud, NVIDIA NIM)
+    custom_key = ai_service.resolve_provider_key("openai", s)
+    custom_url = (os.environ.get("OPENAI_BASE_URL", "").strip() or (s.get("openai_base_url") or "").strip())
+    custom_model = (os.environ.get("OPENAI_MODEL", "").strip() or (s.get("openai_model") or "DeepSeek-V3-0324").strip())
+    if custom_key and custom_url:
+        try:
+            r = requests.post(
+                f"{custom_url.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {custom_key}", "Content-Type": "application/json"},
+                json={"model": custom_model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8},
+                timeout=15,
+            )
+            res["openai_custom"] = {"configured": True, "base_url": custom_url, "model": custom_model, "status": r.status_code, "body": r.text[:200]}
+        except Exception as e:
+            res["openai_custom"] = {"configured": True, "base_url": custom_url, "model": custom_model, "error": str(e)[:180]}
+    else:
+        res["openai_custom"] = {"configured": False}
+
     # Check Pollinations keyless fallback
     try:
         r = requests.post(

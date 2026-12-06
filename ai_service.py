@@ -151,15 +151,26 @@ def get_configured_cloud_providers(settings: Dict[str, Any]) -> List[str]:
     for pid in AUTO_CASCADE_ORDER:
         if resolve_provider_key(pid, settings):
             available.append(pid)
-    # Also include custom OpenAI-compatible endpoint if explicitly configured
+    # Also include custom OpenAI-compatible endpoint (e.g. SambaNova, NVIDIA NIM) if configured
     custom_key = resolve_provider_key("openai", settings)
-    custom_url = (settings.get("openai_base_url") or os.environ.get("OPENAI_BASE_URL", "")).strip()
+    custom_url = (os.environ.get("OPENAI_BASE_URL", "").strip() or (settings.get("openai_base_url") or "").strip())
     if custom_key and custom_url and not any(
         custom_url.rstrip("/") == p["base_url"] and pid in available
         for pid, p in PROVIDER_PRESETS.items()
     ):
         available.append("openai")
     return available
+
+
+def _custom_openai_label(settings: Dict[str, Any]) -> str:
+    url = (os.environ.get("OPENAI_BASE_URL", "").strip() or (settings.get("openai_base_url") or "").strip()).lower()
+    if "sambanova.ai" in url:
+        return "SambaNova"
+    if "nvidia.com" in url:
+        return "NVIDIA NIM"
+    if "groq.com" in url:
+        return "Groq"
+    return "Custom API"
 
 
 def get_active_engine_info(settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -170,6 +181,7 @@ def get_active_engine_info(settings: Dict[str, Any]) -> Dict[str, Any]:
 
     configured = get_configured_cloud_providers(settings)
     has_poll_key = bool(resolve_provider_key("pollinations", settings))
+    custom_label = _custom_openai_label(settings)
 
     if provider == "ollama":
         label = f"🦙 Ollama ({settings.get('ollama_model') or 'llama3.2'})"
@@ -183,14 +195,15 @@ def get_active_engine_info(settings: Dict[str, Any]) -> Dict[str, Any]:
         else:
             label = f"🌸 Pollinations (Fallback · kein {PROVIDER_PRESETS[provider]['env_key']})"
     elif provider == "openai":
-        if resolve_provider_key("openai", settings) or "localhost" in (settings.get("openai_base_url") or ""):
-            label = "⚡ Eigene OpenAI-API"
+        custom_url = os.environ.get("OPENAI_BASE_URL", "").strip() or (settings.get("openai_base_url") or "")
+        if resolve_provider_key("openai", settings) or "localhost" in custom_url:
+            label = f"⚡ {custom_label} (Gratis)"
         else:
             label = "🌸 Pollinations AI (Gratis)"
     else:
         # Auto mode
         if configured:
-            names = [PROVIDER_PRESETS[p]["label"].split(" ")[0] if p in PROVIDER_PRESETS else "Custom" for p in configured]
+            names = [PROVIDER_PRESETS[p]["label"].split(" ")[0] if p in PROVIDER_PRESETS else custom_label for p in configured]
             label = f"⚡ {' + '.join(names[:2])} (Gratis)"
         elif has_poll_key:
             label = "🌸 Pollinations AI (Aktiv)"
@@ -624,28 +637,41 @@ def _try_named_cloud_provider(
     state: Dict[str, Any],
 ) -> Generator[str, None, None]:
     if provider_id == "openai":
-        api_key = resolve_provider_key("openai", settings)
-        base_url = (settings.get("openai_base_url") or os.environ.get("OPENAI_BASE_URL", "")).strip()
+        api_keys = resolve_provider_keys("openai", settings)
+        env_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+        env_model = os.environ.get("OPENAI_MODEL", "").strip()
+        base_url = env_url or (settings.get("openai_base_url") or "").strip()
         if not base_url:
             state["error"] = "Keine OpenAI-kompatible Base-URL konfiguriert"
             return
-        if not api_key and "localhost" not in base_url and "127.0.0.1" not in base_url:
+        if not api_keys and "localhost" not in base_url and "127.0.0.1" not in base_url:
             state["error"] = "Kein API-Key für eigene OpenAI-API gesetzt"
             return
-        model = (settings.get("openai_model") or os.environ.get("OPENAI_MODEL", "llama-3.3-70b-versatile")).strip()
+        model = env_model or (settings.get("openai_model") or "llama-3.3-70b-versatile").strip()
         if model in ("qwen/qwen3.8-27b", ""):
-            model = "llama-3.3-70b-versatile"
-        yield from _try_openai_endpoint(
-            base_url=base_url,
-            api_key=api_key,
-            models=[model],
-            character=character,
-            chat_history=chat_history,
-            settings=settings,
-            temperature=temperature,
-            state=state,
-            supports_vision=True,
-        )
+            model = "DeepSeek-V3-0324" if "sambanova.ai" in base_url.lower() else "llama-3.3-70b-versatile"
+
+        models = [model]
+        if "sambanova.ai" in base_url.lower():
+            for extra in ("DeepSeek-V3-0324", "DeepSeek-V3.1", "Qwen3-32B", "Meta-Llama-3.3-70B-Instruct"):
+                if extra not in models:
+                    models.append(extra)
+
+        keys_to_try = api_keys or [""]
+        for api_key in keys_to_try:
+            yield from _try_openai_endpoint(
+                base_url=base_url,
+                api_key=api_key,
+                models=models,
+                character=character,
+                chat_history=chat_history,
+                settings=settings,
+                temperature=temperature,
+                state=state,
+                supports_vision=True,
+            )
+            if state.get("ok"):
+                return
         return
 
     preset = PROVIDER_PRESETS.get(provider_id)
@@ -825,7 +851,7 @@ def stream_ai_response(character: Dict[str, Any], chat_history: List[Dict[str, A
                 try_order.append(pid)
 
         if "openai" not in try_order and resolve_provider_key("openai", settings):
-            custom_url = (settings.get("openai_base_url") or os.environ.get("OPENAI_BASE_URL", "")).strip()
+            custom_url = (os.environ.get("OPENAI_BASE_URL", "").strip() or (settings.get("openai_base_url") or "").strip())
             if custom_url:
                 try_order.append("openai")
 

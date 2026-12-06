@@ -876,13 +876,20 @@ def get_all_settings(user_id: Optional[str] = None) -> Dict[str, str]:
     if not current_prov or current_prov == "gemini" or (current_prov == "openai" and not has_custom_openai_key and not is_local_openai):
         settings_dict["provider"] = "auto"
 
+    # Render environment overrides for custom OpenAI-compatible endpoints (e.g. SambaNova, NVIDIA NIM)
+    env_openai_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+    env_openai_model = os.environ.get("OPENAI_MODEL", "").strip()
+    if env_openai_url:
+        settings_dict["openai_base_url"] = env_openai_url
+    elif not (settings_dict.get("openai_base_url") or "").strip():
+        settings_dict["openai_base_url"] = "https://api.groq.com/openai/v1"
+
     # Migrate invalid legacy model name
     current_model = (settings_dict.get("openai_model") or "").strip()
-    if not current_model or current_model in ("qwen/qwen3.8-27b", "gpt-4o-mini"):
+    if env_openai_model:
+        settings_dict["openai_model"] = env_openai_model
+    elif not current_model or current_model in ("qwen/qwen3.8-27b", "gpt-4o-mini"):
         settings_dict["openai_model"] = "llama-3.3-70b-versatile"
-
-    if not (settings_dict.get("openai_base_url") or "").strip():
-        settings_dict["openai_base_url"] = "https://api.groq.com/openai/v1"
 
     return settings_dict
 
