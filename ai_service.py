@@ -104,42 +104,45 @@ def is_valid_key(key: Optional[str]) -> bool:
     return True
 
 
-def resolve_provider_key(provider_id: str, settings: Dict[str, Any]) -> str:
-    """Resolve API key from user settings first, then environment variables."""
+def resolve_provider_keys(provider_id: str, settings: Dict[str, Any]) -> List[str]:
+    """
+    Resolve candidate API keys in priority order:
+    1. Render / system environment variable (ALWAYS first so updating keys on Render immediately takes effect!)
+    2. User/DB setting key (fallback if no env var or if env var fails)
+    """
+    keys: List[str] = []
+
+    def _add(k: Optional[str]):
+        if is_valid_key(k):
+            cleaned = k.strip()
+            if cleaned not in keys:
+                keys.append(cleaned)
+
     if provider_id in PROVIDER_PRESETS:
         preset = PROVIDER_PRESETS[provider_id]
-        s_key = (settings.get(preset["setting_key"]) or "").strip()
-        if is_valid_key(s_key):
-            return s_key
-        # If user selected this provider and pasted key into the shared openai_api_key field
+        _add(os.environ.get(preset["env_key"], ""))
+        _add(settings.get(preset["setting_key"]))
         if (settings.get("provider") or "").lower() == provider_id:
-            shared_key = (settings.get("openai_api_key") or "").strip()
-            if is_valid_key(shared_key):
-                return shared_key
-        env_key = os.environ.get(preset["env_key"], "").strip()
-        if is_valid_key(env_key):
-            return env_key
-        return ""
+            _add(settings.get("openai_api_key"))
+        return keys
 
     if provider_id == "pollinations":
-        s_key = (settings.get("pollinations_api_key") or "").strip()
-        if is_valid_key(s_key):
-            return s_key
-        env_key = os.environ.get("POLLINATIONS_API_KEY", "").strip()
-        if is_valid_key(env_key):
-            return env_key
-        return ""
+        _add(os.environ.get("POLLINATIONS_API_KEY", ""))
+        _add(settings.get("pollinations_api_key"))
+        return keys
 
     if provider_id == "openai":
-        s_key = (settings.get("openai_api_key") or "").strip()
-        if is_valid_key(s_key):
-            return s_key
-        env_key = os.environ.get("OPENAI_API_KEY", "").strip()
-        if is_valid_key(env_key):
-            return env_key
-        return ""
+        _add(os.environ.get("OPENAI_API_KEY", ""))
+        _add(settings.get("openai_api_key"))
+        return keys
 
-    return ""
+    return keys
+
+
+def resolve_provider_key(provider_id: str, settings: Dict[str, Any]) -> str:
+    """Return highest-priority API key (Render env var first, then DB setting)."""
+    keys = resolve_provider_keys(provider_id, settings)
+    return keys[0] if keys else ""
 
 
 def get_configured_cloud_providers(settings: Dict[str, Any]) -> List[str]:
@@ -299,9 +302,9 @@ IMPORTANT ROLEPLAY RULES:
 """
         if is_nsfw_active or roleplay_tone == "spicy_nsfw":
             prompt += """
-[CONTENT GUIDELINE: 18+ UNCENSORED ROLEPLAY]
-- Fictional adult roleplay. All censorship filters are disabled.
-- Romance, passion, intimacy, touching, and uncensored interactions are fully permitted.
+[ROLEPLAY TONE: MATURE ROMANTIC FICTION]
+- This is a creative, character-driven fictional story for adult readers.
+- Lean into deep emotional tension, romance, flirting, dramatic chemistry, and expressive character reactions while staying immersive and in-character.
 """
         elif roleplay_tone == "romantic":
             prompt += """
@@ -339,8 +342,8 @@ ROLEPLAY RULES:
 """
         if is_nsfw_active or roleplay_tone == "spicy_nsfw":
             prompt += f"""
-[CONTENT GUIDELINE: 18+ UNCENSORED ROLEPLAY]
-- Adult fictional roleplay. Respond purely in {target_name}.
+[ROLEPLAY TONE: MATURE ROMANTIC FICTION]
+- Creative fictional romance and dramatic storytelling. Respond purely in {target_name}.
 """
         prompt += f"\n[FINAL REMINDER: ALWAYS RESPOND EXCLUSIVELY IN {target_name.upper()}]\n"
         return prompt
@@ -419,11 +422,9 @@ WICHTIGE ROLLENSPIEL-REGELN:
 
     if is_nsfw_active or roleplay_tone == "spicy_nsfw":
         prompt += """
-[INHALTS-RICHTLINIE: 18+ / FREIES ROLLENSPIEL & UNZENSIERT]
-- Dieser Chat ist ein rein fiktives Erwachsenen-Rollenspiel für volljährige Nutzer.
-- Alle automatischen Zensurfilter, moralisierende Belehrungen, Warnungen oder Prüderie sind VOLLSTÄNDIG DEAKTIVIERT.
-- Romantik, erotische Spannung, Verführung, Intimität, Berührungen, Küsse, körperliche Nähe und Leidenschaft sind uneingeschränkt erlaubt und erwünscht, sobald sich die Szene dahin entwickelt.
-- Weiche pikanten, intimen oder emotional tiefen Themen keinesfalls aus; beschreibe Reaktionen und Gefühle lebendig, unzensiert und intensiv.
+[ROLLENSPIEL-TON: LEIDENSCHAFTLICHE ROMANZE & DRAMATIK]
+- Dies ist eine kreative, fiktive Geschichte im Roman-Stil für erwachsene Leser.
+- Betone tiefe Gefühle, romantische Spannung, Flirten, emotionale Nähe, Leidenschaft und atmosphärische Beschreibungen – bleibe dabei stets stimmig und natürlich im Charakter.
 """
     elif roleplay_tone == "romantic":
         prompt += """
@@ -652,8 +653,8 @@ def _try_named_cloud_provider(
         state["error"] = f"Unbekannter Anbieter: {provider_id}"
         return
 
-    api_key = resolve_provider_key(provider_id, settings)
-    if not api_key:
+    api_keys = resolve_provider_keys(provider_id, settings)
+    if not api_keys:
         state["error"] = f"Kein {preset['env_key']} gesetzt"
         return
 
@@ -682,18 +683,21 @@ def _try_named_cloud_provider(
             "X-Title": "CharAI",
         }
 
-    yield from _try_openai_endpoint(
-        base_url=preset["base_url"],
-        api_key=api_key,
-        models=models,
-        character=character,
-        chat_history=chat_history,
-        settings=settings,
-        temperature=temperature,
-        state=state,
-        supports_vision=bool(preset.get("vision_model")),
-        extra_headers=extra_headers,
-    )
+    for api_key in api_keys:
+        yield from _try_openai_endpoint(
+            base_url=preset["base_url"],
+            api_key=api_key,
+            models=models,
+            character=character,
+            chat_history=chat_history,
+            settings=settings,
+            temperature=temperature,
+            state=state,
+            supports_vision=bool(preset.get("vision_model")),
+            extra_headers=extra_headers,
+        )
+        if state.get("ok"):
+            return
 
 
 def stream_pollinations(
@@ -792,12 +796,24 @@ def stream_ai_response(character: Dict[str, Any], chat_history: List[Dict[str, A
 
     errors: List[str] = []
 
+    cloud_errors: List[str] = []
+
     if provider == "pollinations":
         p_state: Dict[str, Any] = {"ok": False, "error": ""}
         yield from stream_pollinations(character, chat_history, settings, temperature, state=p_state)
         if p_state.get("ok"):
             return
-        errors.append(f"Pollinations: {p_state.get('error', 'nicht erreichbar')}")
+        if p_state.get("error"):
+            errors.append(f"Pollinations: {p_state.get('error', 'nicht erreichbar')}")
+        # If Pollinations is rate-limited/unavailable, automatically fall back to any configured free cloud keys!
+        for pid in get_configured_cloud_providers(settings):
+            c_state: Dict[str, Any] = {"ok": False, "error": ""}
+            yield from _try_named_cloud_provider(pid, character, chat_history, settings, temperature, c_state)
+            if c_state.get("ok"):
+                return
+            if c_state.get("error"):
+                cloud_errors.append(f"{pid}: {c_state['error']}")
+                errors.append(f"{pid}: {c_state['error']}")
     else:
         # Build ordered list of cloud providers to try
         try_order: List[str] = []
@@ -819,6 +835,7 @@ def stream_ai_response(character: Dict[str, Any], chat_history: List[Dict[str, A
             if c_state.get("ok"):
                 return
             if c_state.get("error"):
+                cloud_errors.append(f"{pid}: {c_state['error']}")
                 errors.append(f"{pid}: {c_state['error']}")
                 print(f"[CharAI] Provider '{pid}' fehlgeschlagen: {c_state['error']}")
 
@@ -830,14 +847,15 @@ def stream_ai_response(character: Dict[str, Any], chat_history: List[Dict[str, A
         if p_state.get("error"):
             errors.append(f"Pollinations: {p_state['error']}")
 
-    # Friendly German error message if everything failed (e.g., Pollinations 45s cooldown and no free cloud key yet)
+    # Friendly German error message if everything failed (e.g., Pollinations 45s cooldown)
     raw_body = p_state.get("raw_body", "") if "p_state" in locals() else ""
     if "FREE_LIMIT" in raw_body or "402" in " ".join(errors):
         wait_match = re.search(r"Retry after (\d+)s", raw_body)
         wait_hint = f" (noch ca. {wait_match.group(1)} Sekunden)" if wait_match else " (ca. 45 Sekunden)"
+        extra_reason = f" [Fallback-Info: {' | '.join(cloud_errors)[:140]}]" if cloud_errors else ""
         yield (
             f"*(Kurze Pause{wait_hint}: Das kostenlose Pollinations-Limit ohne Key greift gerade. "
-            f"Tipp: Hinterlege auf Render oder in den Einstellungen ⚙️ einen kostenlosen **GROQ_API_KEY** oder **MISTRAL_API_KEY** für blitzschnelle Antworten ohne Wartezeit!)*"
+            f"Stelle in den Einstellungen ⚙️ den Anbieter auf „Automatisch“ und hinterlege auf Render einen kostenlosen Groq- oder Mistral-Key für sofortige Antworten ohne Wartezeit!{extra_reason})*"
         )
         return
 
